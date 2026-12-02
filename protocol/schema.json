@@ -163,6 +163,9 @@
         "key": {
           "type": "string",
           "maxLength": 100
+        },
+        "fyi": {
+          "type": "boolean"
         }
       },
       "required": ["title", "text"],
@@ -243,6 +246,11 @@
         "error": {
           "type": "string",
           "maxLength": 500
+        },
+        "limitedUntil": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "(Z|[+-]\\d\\d:\\d\\d)$"
         },
         "session": {
           "type": "string",
@@ -398,6 +406,20 @@
       "required": ["key", "text", "task"],
       "additionalProperties": false
     },
+    "ask-worker": {
+      "type": "object",
+      "properties": {
+        "task": {
+          "type": "string",
+          "maxLength": 200,
+          "minLength": 1,
+          "pattern": "\\S"
+        },
+        "ask": { "$ref": "#/$defs/ask" }
+      },
+      "required": ["task", "ask"],
+      "additionalProperties": false
+    },
     "job": {
       "type": "object",
       "properties": {
@@ -424,6 +446,9 @@
               "type": "string"
             },
             "prompt": {
+              "type": "string"
+            },
+            "title": {
               "type": "string"
             },
             "emits": {
@@ -467,6 +492,9 @@
             "effort": {
               "type": "string"
             },
+            "tier": {
+              "type": "string"
+            },
             "access": {
               "enum": ["read", "edit", "full"]
             },
@@ -475,6 +503,9 @@
               "items": {
                 "type": "string"
               }
+            },
+            "program": {
+              "type": "string"
             },
             "timeout": {
               "type": "integer",
@@ -521,6 +552,12 @@
               "type": "array",
               "items": {
                 "$ref": "#/$defs/context-decided"
+              }
+            },
+            "tags": {
+              "type": "array",
+              "items": {
+                "type": "string"
               }
             }
           },
@@ -595,6 +632,12 @@
         },
         "link": {
           "type": ["string", "null"]
+        },
+        "rule": {
+          "type": ["string", "null"]
+        },
+        "lane": {
+          "type": "string"
         }
       },
       "required": [
@@ -676,9 +719,52 @@
             "type": "string",
             "maxLength": 200
           }
+        },
+        "paused": {
+          "description": "Rules that match the event but are paused, so it was recorded for them and not dispatched.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 200
+          }
         }
       },
       "required": ["event", "duplicate", "routed"],
+      "additionalProperties": false
+    },
+    "eventOutcome": {
+      "description": "What became of an event, read with the key of the source that sent it.",
+      "type": "object",
+      "properties": {
+        "event": { "type": "integer", "minimum": 1 },
+        "routed": { "type": "array", "items": { "type": "string", "maxLength": 200 } },
+        "paused": { "type": "array", "items": { "type": "string", "maxLength": 200 } },
+        "runs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "run": { "type": "integer", "minimum": 1 },
+              "rule": { "type": "string", "maxLength": 200 },
+              "state": { "enum": ["queued", "claimed", "unknown", "done", "nothing", "cancelled"] },
+              "attempts": { "type": "integer", "minimum": 0 },
+              "error": { "type": ["string", "null"] },
+              "finishedAt": { "anyOf": [{ "type": "null" }, { "type": "string", "format": "date-time" }] },
+              "summary": {
+                "description": "Null until it ends, and whenever the run also took another source's events.",
+                "type": ["string", "null"]
+              },
+              "events": {
+                "description": "What its receipt sent; null whenever the run also took another source's events.",
+                "anyOf": [{ "type": "null" }, { "type": "array", "items": { "$ref": "#/$defs/event" } }]
+              }
+            },
+            "required": ["run", "rule", "state", "attempts", "error", "finishedAt", "summary", "events"],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": ["event", "routed", "paused", "runs"],
       "additionalProperties": false
     },
     "receiptAck": {
@@ -825,6 +911,9 @@
           "type": ["integer", "null"],
           "minimum": 0
         },
+        "chosen": {
+          "type": ["string", "null"]
+        },
         "text": {
           "type": ["string", "null"]
         },
@@ -836,9 +925,15 @@
         },
         "at": {
           "type": "string"
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
-      "required": ["card", "title", "options", "choice", "text", "about", "by", "at"],
+      "required": ["card", "title", "options", "choice", "chosen", "text", "about", "by", "at", "events"],
       "additionalProperties": true
     },
     "context-timer": {
@@ -852,9 +947,15 @@
         },
         "at": {
           "type": "string"
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
-      "required": ["key", "about", "at"],
+      "required": ["key", "about", "at", "events"],
       "additionalProperties": true
     },
     "context-open": {

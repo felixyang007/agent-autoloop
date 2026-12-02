@@ -1,21 +1,18 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { cpSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const edits: [string, string, string, string][] = [
-  ["event-duplicate", "decide.ts", "if (existing) return { event:", "if (false && existing) return { event:"],
+  ["event-duplicate", "decide.ts", "if (existing) {", "if (false && existing) {"],
   ["source-boundary", "decide.ts", "rule.when.source === source", "true"],
-  ["parallel-lane", "decide.ts", 'const lane = rule.parallel ? subject : ""', 'const lane = ""'],
+  ["parallel-lane", "decide.ts", 'id, rule.parallel ? event.subject : "")', 'id, "")'],
+  ["session-in-use", "decide.ts", "going.some((other) => (other.session ?? other.resume) === session)", "false"],
+  ["resume-after-stop", "decide.ts", 'last?.state !== "cancelled" && ', ""],
   ["group-capacity", "decide.ts", "claimed.filter((other) => other.grp === run.grp).length <", "0 <"],
   ["lane-exclusion", "decide.ts", "!claimed.some((other) => other.grp === run.grp && other.lane === run.lane)", "true"],
-  [
-    "worker-boundary",
-    "decide.ts",
-    'run.state === "queued" &&\n    agents.includes(ruleNamed(draft, run.rule)?.to ?? "")',
-    'run.state === "queued" &&\n    true',
-  ],
+  ["worker-boundary", "decide.ts", "!agents.includes(rule.to)", "false"],
   ["retry-delay", "decide.ts", "5 * MINUTE * 2 ** (attempts - 1)", "0 * MINUTE * 2 ** (attempts - 1)"],
   [
     "receipt-replay",
@@ -37,24 +34,14 @@ const edits: [string, string, string, string][] = [
   ["quiet-delivery", "decide.ts", "if (card.quiet ||", "if (false ||"],
   ["delivery-lease", "decide.ts", "not_before: iso(now + MINUTE)", "not_before: iso(now)"],
   ["delivery-version", "decide.ts", "version: Math.max(delivery.version, version)", "version: version"],
-  [
-    "timer-fire",
-    "decide.ts",
-    "timer.event_id === null && Date.parse(timer.at) <= now",
-    "timer.event_id !== null && Date.parse(timer.at) <= now",
-  ],
+  ["timer-fire", "decide.ts", "Date.parse(timer.at) <= now", "Date.parse(timer.at) > now"],
   [
     "cron-latest",
     "decide.ts",
     "latestBefore(cron, Date.parse(schedule.next_at), now, timezone)",
     "Date.parse(schedule.next_at)",
   ],
-  [
-    "retry-deadline",
-    "due.ts",
-    'run.state === "queued" && notBefore > now',
-    'run.state === "queued" && notBefore < now',
-  ],
+  ["retry-deadline", "due.ts", 'if (notBefore > now) add("retry"', 'if (notBefore < now) add("retry"'],
   ["due-after-change", "decide.ts", 'if (!draft.changes.length && type !== "tick")', 'if (type !== "tick")'],
   ["due-at-tick", "decide.ts", 'if (!draft.changes.length && type !== "tick")', "if (!draft.changes.length)"],
   ["offline-hides-new-work", "due.ts", "waiting.every((run) => run.created_at <= card.closed_at)", "true"],
@@ -67,9 +54,18 @@ const edits: [string, string, string, string][] = [
   ["log-append", "store.ts", "for (const fact of facts) insert.run", "for (const fact of []) insert.run"],
   ["transaction-removed", "store.ts", "return transaction(db, () => {", "return ((work) => work())(() => {"],
 ];
-const tests = ["kernel", "events", "cards", "runs", "schedule", "stream", "purity", "queue-costs", "http"].map(
-  (n) => `tests/${n}.test.ts`,
-);
+const tests = [
+  "kernel",
+  "events",
+  "cards",
+  "runs",
+  "schedule",
+  "stream",
+  "purity",
+  "queue-costs",
+  "http",
+  "resume-thread",
+].map((n) => `tests/${n}.test.ts`);
 export function mutate() {
   const root = join(import.meta.dirname, "..");
   const folder = mkdtempSync(join(tmpdir(), "agent-autoloop-mutation-"));
@@ -81,12 +77,21 @@ export function mutate() {
       cwd: folder,
       env,
       encoding: "utf8",
-      timeout: 30000,
+      // One run takes about 4 s here and 20–30 s on the windows-latest runner, where 30 s cut a valid run off with
+      // ETIMEDOUT. The job's own timeout still bounds a mutation that really hangs.
+      timeout: 120_000,
     });
   try {
-    for (const name of ["kernel", "protocol", "host", "tests", "package.json"])
+    // All of it: a test that reads a folder left out here fails the baseline here and nowhere else (#119, then #128).
+    for (const name of readdirSync(root).filter((name) => ![".git", ".claude", "node_modules"].includes(name)))
       cpSync(join(root, name), join(folder, name), { recursive: true });
-    symlinkSync(join(root, "node_modules"), join(folder, "node_modules"));
+    // A junction needs no privilege on Windows, where a directory symlink does: the same reason `cli/main.ts` links the
+    // skill with one. Node reads through either.
+    symlinkSync(
+      join(root, "node_modules"),
+      join(folder, "node_modules"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
     const baseline = run();
     assert.equal(baseline.status, 0, baseline.stdout + baseline.stderr);
     assert.ok(Number(/# tests (\d+)/.exec(baseline.stdout)?.[1]) > 50, "基线必须确实执行行为测试");
@@ -125,7 +130,9 @@ export function mutate() {
     }
     return { total: mutations.length, killed, survived, invalid, ratio: killed / mutations.length };
   } finally {
-    rmSync(folder, { recursive: true, force: true });
+    // A child that just exited can still hold a file in there for a moment, and on the windows-latest runner that came
+    // back as EPERM on this very call. Node retries EPERM/EBUSY itself, so nothing here has to guess how long to wait.
+    rmSync(folder, { recursive: true, force: true, maxRetries: 10 });
   }
 }
 if (import.meta.main) console.log(JSON.stringify(mutate(), null, 2));

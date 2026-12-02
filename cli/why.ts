@@ -44,7 +44,11 @@ export function formatWhy(id: number, facts: Fact[]) {
     }
     if (row.link && row.link === links.get(row.issued) && row.link !== before?.link) add(fact.at, `会话：${row.link}`);
     if (row.finished_at && row.finished_at !== before?.finished_at) {
-      add(row.finished_at, `结束：${row.summary || (row.state === "cancelled" ? "已停止" : "没有填写结论")}`);
+      add(
+        row.finished_at,
+        // An error that came with this end is its reason; one left from an earlier attempt was told when it came.
+        `结束：${row.summary || (row.error !== before?.error && row.error) || (row.state === "cancelled" ? "已停止" : "没有填写结论")}`,
+      );
     }
     if (receipt && row.state === "queued" && row.attempts !== before?.attempts) {
       add(fact.at, `本次未完成：${row.error}；重试时间 ${time(row.not_before)}`);
@@ -54,7 +58,7 @@ export function formatWhy(id: number, facts: Fact[]) {
 
   function tellCard(row: Row, before: Row | undefined, receipt: boolean) {
     const own = row.run_id === id;
-    if (!before && own && !row.fyi) {
+    if (!before && own && (!row.fyi || row.key.startsWith("thread:"))) {
       const options = JSON.parse(row.options) as string[];
       add(row.created_at, `${row.kind === "ask" ? "提问" : "通知"}：${row.title}`);
       if (row.text)
@@ -89,9 +93,14 @@ export function formatWhy(id: number, facts: Fact[]) {
       if (table === "events" && row && !before && events.has(row.id)) {
         add(row.received_at, `触发事件：${eventText(row)}`);
       }
+      if (fact.type === "replayRule" && table === "run_events" && row?.run_id === id) {
+        const event = previous.get(`events:${row.event_id}`);
+        add(fact.at, `本人补跑暂停时跳过的事件${event ? `：${eventText(event)}` : ""}`);
+      }
       if (table === "runs" && row?.id === id) tellRun(fact, row, before, receipt);
       if (table === "cards" && row) tellCard(row, before, receipt);
-      if (receipt && table === "timers") {
+      // A look-again that already came due leaves the projection once its run ends; that is not a cancellation.
+      if (receipt && table === "timers" && (row || before?.event_id == null)) {
         add(fact.at, row ? `安排复查：${row.about}；时间 ${time(row.at)}` : `取消复查：${before?.key ?? key}`);
       }
       if (receipt && table === "events" && row && !before && !events.has(row.id)) {

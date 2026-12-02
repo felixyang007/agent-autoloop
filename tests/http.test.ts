@@ -4,11 +4,12 @@
 // in place of a worker key; an oversized or non-JSON body is read; health doesn't say which commit is running; state is open
 // to anyone; a worker tells as a task that isn't its own, or one matter twice; a channel answers without being on the list;
 // a cookie or a sign-in opens anything; someone other than the owner reads everything, answers, resolves or stops; looking
-// at a card's link answers it; a card's words run as markup or the page loads a script; Enter in the text box picks the first
-// option; a card link answers more than its card; a webhook with a bad signature is taken, or one without an adapter; a
-// webhook's secret leaks into anything it returns; the owner's key opens the worker's door; a page other than a card's exists;
-// a card's link still answers or shows the card after its week, or sends you to a command that doesn't work; a link opens
-// when no channel takes links.
+// at a card's link answers it; a card's words run as markup or the page loads a script; Enter in the text box picks the
+// first option; a card link answers more than its card; a notice's note is made mandatory; a webhook with a bad signature is
+// taken, or one without an adapter; a webhook's secret leaks into anything it returns; the owner's key opens the worker's
+// door; a page other than a card's exists; a card's link still answers or shows the card after its week, or sends you to a
+// command that doesn't work; a link opens when no channel takes links; a channel isn't told which matter a card is about,
+// so a task sent in one chat can't be answered in that chat.
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -32,8 +33,8 @@ export default function ({ headers, body, secret }) {
 );
 process.env.AGENT_AUTOLOOP_SECRET_HOOKS = "hook-secret";
 const { serve } = await import("../host/http.ts");
-const { addKey, createCard, reloadRules } = await import("../host/runtime.ts");
-const { all, one } = await import("../host/runtime.ts");
+const { addKey, createCard, getView, reloadRules, view } = await import("./hub.ts");
+const { all, one } = await import("./hub.ts");
 
 const keys = {
   app: addKey("source", "app"),
@@ -236,6 +237,29 @@ test("a channel comes for cards, reports them, and passes on who answered; the l
   );
 });
 
+test("a channel is told which matter a card is about, so it can answer where the matter came from", async () => {
+  await call("/v1/events", { key: keys.app, body: note(55) });
+  const job = (await call("/v1/work?claim=c-55&wait=0", { key: keys.w1 })).json.job;
+  const ask = [{ title: "从哪来回哪去", text: "选一个", options: ["甲", "乙"] }];
+  await call(`/v1/runs/${job.run}/result`, { key: job.token, body: { outcome: "done", ask } });
+  const lanes: Record<string, string> = {};
+  for (;;) {
+    const { json } = await call("/v1/cards/next?wait=0", { key: keys.chat });
+    if (!json.card) break;
+    lanes[json.card.title] = json.card.lane;
+    await call(`/v1/cards/${json.card.id}/delivered`, {
+      key: keys.chat,
+      body: { version: json.card.version, ref: "x" },
+    });
+  }
+  // The claim may hand over an earlier matter's run still queued, so compare with the run that asked.
+  assert.equal(
+    lanes["从哪来回哪去"],
+    job.context.events[0].subject,
+    "a parallel rule's card carries its event's subject",
+  );
+});
+
 test("the owner's key reads everything, answers, resolves and stops; nothing else does, and there's no sign-in", async () => {
   assert.equal((await call("/v1/login/code", { key: keys.owner, body: {} })).status, 404);
   assert.equal((await call("/login?code=x", { redirect: "manual" })).status, 404);
@@ -304,12 +328,15 @@ test("a card's link is a plain page: it shows that card as words, runs nothing, 
   assert.match(page.headers.get("content-type")!, /^text\/html/);
   assert.ok(!/<script|<b>|<i>/.test(page.text), page.text);
   assert.ok(page.text.includes("&lt;script&gt;alert(1)&lt;/script&gt;链接答"));
+  assert.match(page.text, /<p class="from">来源：[^<]+<\/p>/, "the page says which rule the card came from");
   assert.match(page.headers.get("content-security-policy")!, /default-src 'none'/);
   assert.equal(page.headers.get("referrer-policy"), "no-referrer");
   assert.equal(page.headers.get("cache-control"), "no-store");
   assert.equal(stored(id).state, "open", "looking at it, as a chat app previewing the link does, answers nothing");
   const forms = page.text.split("<form").slice(1);
   assert.equal(forms.length, 2);
+  assert.match(forms[0], /<button name="choice" value="0" class="best" autofocus>/);
+  assert.equal(page.text.split("autofocus").length - 1, 1, "Enter submits only the focused recommended option");
   assert.ok(!forms[1].includes('name="choice"'), "Enter in the text box doesn't pick an option");
 
   assert.equal((await call("/c/made-up")).status, 404);
@@ -327,11 +354,20 @@ test("a card's link is a plain page: it shows that card as words, runs nothing, 
   assert.equal((await call(`${path}.json`)).status, 404);
 });
 
+test("a card link focuses its first option when the agent recommends none", async () => {
+  const { path } = await linkFor(66, {
+    ask: [{ title: "没有推荐项", text: "选一个", options: ["甲", "乙"] }],
+  });
+  const page = await call(path);
+  assert.match(page.text, /<button name="choice" value="0" autofocus>/);
+  assert.equal(page.text.split("autofocus").length - 1, 1);
+});
+
 test("a card's link lasts a week: after that it neither answers nor shows the card", async () => {
   const days = (count: number) => Date.now() - count * 24 * 60 * 60_000;
   const made = (key: string, at: number) =>
     createCard({ key, kind: "ask", title: "放了很久的问题", text: "放了很久的内容", options: ["甲", "乙"] }, at).card;
-  const linkOf = (id: number) => `/c/${one<{ token: string }>("SELECT token FROM cards WHERE id = ?", [id])!.token}`;
+  const linkOf = (id: number) => new URL(view(getView().get("cards", id)!, null, true).link!).pathname;
 
   const recent = made("link-recent", days(6));
   assert.equal((await call(linkOf(recent))).status, 200);
@@ -375,6 +411,7 @@ test("a card's link takes words of your own, and a notice takes a line of its ow
   assert.equal(page.text.split("<form").length - 1, 2);
   assert.ok(page.text.includes("已处理"));
   assert.ok(page.text.includes("记录并结案"), "a notice can be settled with a line of your own");
+  assert.ok(!page.text.split("<form")[2].includes("required"), "a notice's note may be left blank");
   assert.equal((await form(told.path, `text=${encodeURIComponent("清了 3GB 缓存")}`)).status, 303);
   assert.equal(stored(told.id).state, "closed");
   assert.equal(stored(told.id).answer, "清了 3GB 缓存", "the line is kept with the card");

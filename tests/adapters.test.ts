@@ -1,24 +1,45 @@
 // What's different about each agent. Failure cases: a level of access maps to the wrong flag, full access is given unasked,
-// a retry starts a new conversation instead of going on, an error or a turn that never finished counts as an answer, a
-// program's warning is taken for its answer, a finished Claude run printed as one JSON array is read as a failure, the
+// a retry starts a new conversation instead of going on, an error or a turn that never finished counts as an answer, the
+// reason a run failed starts half way through a character when the CLI printed more than 300 units, a reconnect Codex
+// announced and got over before its turn finished fails the finished run, a program's warning is taken
+// for its answer, a finished Claude run printed as one JSON array is read as a failure, the
 // session isn't picked out, a command line's placeholder isn't filled in, or a background Codex run assumes it inherited
 // an application's browser connection. A turn that got going and then broke, or was killed before it finished, doesn't
 // say it started, so the worker runs its prompt again; one that never got going says it did, so the worker doesn't start a
 // new session for it; what Claude said before a background task ended is taken for its answer, or starts the wait for a
-// turn that won't exit; the raw messages of a broken Claude run become the reason it failed. A line of output that's JSON
-// but no message, like `null`, stops a plugin reading anything.
+// turn that won't exit; the raw messages of a broken Claude run become the reason it failed. A receipt an Agent wrote
+// and then lost because a background task called it back for another turn is dropped, so the card it asked for never
+// exists and the work looks untouched; or, carried along, it replaces one the last turn wrote wrongly, so a cancelled
+// review comes back. Claude's tokens leave out what it read from its cache while the others' count it, so the same
+// work reads as a fraction of Codex's. A line of output that's JSON
+// but no message, like `null`, stops a plugin reading anything. A command line's placeholder pass rewrites the prompt
+// itself — a `{cwd}` or a `$&` the person wrote arrives as the folder or as `{prompt}` — so the program is asked
+// something other than what the event said. A built-in agent starts the program it finds, not the one its rules name,
+// so a wrapper that sends Claude Code to another service is never run. A service tier the rules name for Codex never
+// reaches its command line, so the run takes whatever tier the machine's own Codex config has that day. A program
+// missing for a moment, as while an update reinstalls it, stays missing until the worker restarts, and keeps handing out
+// a path it found after an update deleted that program. The Codex the desktop app installs is missed once an update
+// leaves PATH naming the folder it deleted, and a lookup that runs while that update empties the folder throws the
+// lookup out instead of skipping the folder. A program a terminal finds only because ~/.zshrc or ~/.bashrc puts its
+// folder on PATH is missing for a worker launchd or systemd started.
+// Claude at its usage limit doesn't say when it resets, so the hub keeps handing it rounds that fail within seconds.
 import assert from "node:assert/strict";
-import { writeFileSync } from "node:fs";
+import { mkdirSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setup } from "./helpers.ts";
+import { readMessage, resultFrom } from "../worker/contract.ts";
 
 process.env.PATH = `/nonexistent:${process.env.PATH}`;
 const { findProgram } = await import("../worker/agents.ts");
 // Command construction must also run on CI machines without Codex installed.
 const shell = process.env.SHELL;
-const lookup = join(setup("adapters"), "lookup.sh");
-writeFileSync(lookup, '#!/bin/sh\nprintf "%s\\n" /test/codex\n', { mode: 0o755 });
+const primed = setup("adapters");
+const lookup = join(primed, "lookup.sh");
+// A program a path names has to be there: the worker looks a cached one up again once the file it named is gone.
+const installed = join(primed, "codex");
+writeFileSync(installed, "", { mode: 0o755 });
+writeFileSync(lookup, `#!/bin/sh\nprintf "%s\\n" '${installed}'\n`, { mode: 0o755 });
 process.env.SHELL = lookup;
 findProgram("codex");
 if (shell === undefined) delete process.env.SHELL;
@@ -26,7 +47,10 @@ else process.env.SHELL = shell;
 type Adapter = import("../worker/agents.ts").Adapter;
 const claude: Adapter = (await import("../plugins/claude/agent.ts")).default;
 const codex: Adapter = (await import("../plugins/codex/agent.ts")).default;
+const { inTheApp } = await import("../plugins/codex/agent.ts");
 const command: Adapter = (await import("../plugins/command/agent.ts")).default;
+const dsh: Adapter = (await import("../plugins/dsh/agent.ts")).default;
+const zcode: Adapter = (await import("../plugins/zcode/agent.ts")).default;
 
 const turn = {
   prompt: "做这件事",
@@ -50,6 +74,14 @@ const stubbed = (adapter: Adapter, t: object) => {
     return null;
   }
 };
+
+test("a built-in agent starts the program its rules name, with its own arguments after it", () => {
+  for (const adapter of [claude, codex, dsh, zcode]) {
+    const argv = adapter.command({ ...turn, program: "/opt/bin/via-gateway" });
+    assert.equal(argv[0], "/opt/bin/via-gateway");
+    assert.ok(argv.includes("做这件事") || argv.some((part) => part.includes("做这件事")), "the prompt still goes in");
+  }
+});
 
 test("Claude Code: access, new and going on, model", { skip: !stubbed(claude, {}) }, () => {
   const argv = stubbed(claude, {})!;
@@ -84,7 +116,7 @@ test("Claude Code: reading its result", () => {
   assert.deepEqual(claude.read(`noise\n${line({})}\n`, 0, ""), {
     text: "好了",
     session: "s",
-    usage: { input: 10, output: 2, cached: 6 },
+    usage: { input: 16, output: 2, cached: 5 },
     sessionUsage: { cost: 0.5 },
     finished: true,
   });
@@ -156,6 +188,23 @@ test("Claude Code: a resume that never got going doesn't say it started, and say
   assert.deepEqual(claude.read(stream(hook), null, ""), { session: "s" });
 });
 
+test("Claude Code: at its usage limit it says when that resets", () => {
+  // Cut down from a real 2.1.318 run on 2026-11-06.
+  const limit = {
+    type: "rate_limit_event",
+    rate_limit_info: { status: "rejected", resetsAt: 1793944200, rateLimitType: "five_hour" },
+    session_id: "s",
+  };
+  const words = "You've hit your 5-hour limit · resets 1:50pm (Asia/Shanghai)";
+  const refused = { ...said(words), is_error: true, api_error: "usage_limit_reached", api_error_status: 429 };
+  const reading = claude.read(stream(init, limit, refused), 1, "");
+  assert.deepEqual([reading.error, reading.limitedUntil], [words, "2026-11-06T05:50:00.000Z"]);
+  const unsaid = Date.parse(claude.read(stream(init, refused), 1, "").limitedUntil!) - Date.now();
+  assert.ok(unsaid > 59 * 60_000 && unsaid <= 60 * 60_000, "no time given: an hour");
+  const other = claude.read(stream(init, { ...said("API Error: 500"), is_error: true }), 1, "");
+  assert.equal(other.limitedUntil, undefined, "any other error is retried as before");
+});
+
 test("Claude Code: the raw messages of a broken run aren't the reason it failed", () => {
   assert.equal(claude.read(stream(init, tool, toolResult), 1, "连接断了").error, "连接断了");
   assert.doesNotMatch(claude.read(stream(init, tool, toolResult), 1, "").error!, /机密|tool_result/);
@@ -185,6 +234,65 @@ test("Claude Code: what it said before a background task ended isn't its answer"
   assert.equal(claude.read(done, 0, "").text, "结束了");
 });
 
+test("Claude Code: a receipt it wrote isn't lost when a background task calls it back", () => {
+  const block = (receipt: object) => "```agent-autoloop\n" + JSON.stringify(receipt) + "\n```";
+  const ask = { title: "要不要修", text: "这个缺陷要不要修", options: ["修", "不修"], recommend: 0, key: "k" };
+  // The task ends after the answer, so Claude Code is called back for another turn that says nothing about the ask.
+  const called = stream(
+    init,
+    tool,
+    tasks("t1"),
+    toolResult,
+    said(`查清楚了，等你决定。\n\n${block({ ask: [ask] })}`, 30),
+    tasks(),
+    init,
+    tool,
+    said("没事可做：已经发过卡了"),
+  );
+  const read = claude.read(called, 0, "");
+  assert.ok(read.text!.startsWith("没事可做：已经发过卡了"), "the last turn's word is still the answer");
+  const handed = resultFrom(readMessage(read.text!), {});
+  assert.equal(handed.problem, undefined, "and it is handed in as a receipt the hub can read");
+  assert.deepEqual(handed.result.ask, [ask]);
+  assert.equal(handed.result.outcome, "nothing", "the last turn's own words decide the outcome");
+  // Called back more than once, the latest receipt it wrote is the one that still counts.
+  const twice = stream(
+    init,
+    said(`第一次\n\n${block({ notice: [{ title: "旧的", text: "旧的通知" }] })}`),
+    init,
+    said(`第二次\n\n${block({ notice: [{ title: "新的", text: "新的通知" }] })}`),
+    init,
+    said("没事可做：都发过了"),
+  );
+  const notices = (text: string) => readMessage(text).receipt?.notice as { title: string; text: string }[] | undefined;
+  assert.equal(notices(claude.read(twice, 0, "").text!)?.[0].title, "新的");
+  // Its own receipt is not replaced by an older one, and with none before it nothing is invented.
+  const own = stream(
+    init,
+    said(`先说一句\n\n${block({ notice: [{ title: "旧的", text: "旧的通知" }] })}`),
+    init,
+    said(`最后\n\n${block({ later: [{ key: "c", at: "2026-11-08T09:00:00+08:00", about: "复查" }] })}`),
+  );
+  const kept = readMessage(claude.read(own, 0, "").text!).receipt as {
+    notice?: unknown;
+    later?: { key: string }[];
+  };
+  assert.equal(kept.later?.[0].key, "c", "it keeps the receipt of its own last turn");
+  assert.equal(kept.notice, undefined, "and no older one is added beside it");
+  assert.equal(claude.read(stream(init, said("先说一句"), init, said("最后一句")), 0, "").text, "最后一句");
+  // A last turn that wrote a receipt wrongly is asked to write it again, not handed an older one in its place.
+  const earlier = said(
+    `先说一句\n\n${block({ later: [{ key: "c", at: "2026-11-08T09:00:00+08:00", about: "复查" }] })}`,
+  );
+  const mislabelled = "最后\n\n```json\n" + JSON.stringify({ later: [{ key: "c", cancel: true }] }) + "\n```";
+  const unclosed = "最后\n\n```agent-autoloop\n" + JSON.stringify({ later: [{ key: "c", cancel: true }] }) + "```";
+  for (const last of [mislabelled, unclosed]) {
+    const message = readMessage(claude.read(stream(init, earlier, init, said(last)), 0, "").text!);
+    assert.equal(message.receipt, undefined, "the older receipt stands in for the one it got wrong");
+    assert.ok(message.problem, "and it isn't asked to write its own again");
+  }
+});
+
 test("Codex: access, new and going on", { skip: !stubbed(codex, {}) }, () => {
   const argv = stubbed(codex, {})!;
   assert.deepEqual(argv.slice(1, 4), ["exec", "--json", "--skip-git-repo-check"]);
@@ -193,12 +301,15 @@ test("Codex: access, new and going on", { skip: !stubbed(codex, {}) }, () => {
   assert.ok(argv.includes('approval_policy="never"'));
   assert.ok(stubbed(codex, { access: "read" })!.includes('sandbox_mode="read-only"'));
   assert.ok(stubbed(codex, { access: "full" })!.includes('sandbox_mode="danger-full-access"'));
-  const again = stubbed(codex, { resume: "thread-1", model: "m", effort: "xhigh" })!;
+  const again = stubbed(codex, { resume: "thread-1", model: "m", effort: "xhigh", tier: "priority" })!;
   assert.deepEqual(again.slice(1, 3), ["exec", "resume"]);
   assert.equal(again.at(-2), "thread-1");
   assert.equal(again.at(-1), argv.at(-1));
   assert.ok(has(again, "-m", "m"));
   assert.ok(again.includes('model_reasoning_effort="xhigh"'));
+  assert.ok(again.includes('service_tier="priority"'));
+  assert.ok(stubbed(codex, { tier: "priority" })!.includes('service_tier="priority"'), "a new run gets it too");
+  assert.ok(!argv.some((part) => part.startsWith("service_tier")), "left to Codex's own config unless the rules say");
 });
 
 test("Codex: new and resumed runs use only browser access configured for the background task", () => {
@@ -221,6 +332,15 @@ test("Codex: only a finished turn's last message is its answer", () => {
   const said = (text: string) => ({ type: "item.completed", item: { type: "agent_message", text } });
   const ended = { type: "turn.completed", usage: { input_tokens: 9, cached_input_tokens: 3, output_tokens: 1 } };
   assert.deepEqual(codex.read(lines(started, warning, said("中途"), said("好了"), ended), 0, ""), {
+    session: "t",
+    text: "好了",
+    finished: true,
+    sessionUsage: { input: 9, output: 1, cached: 3 },
+  });
+  // A reconnect Codex announced and then got over (it fell back to another transport and carried on) is not how the
+  // turn ended: twelve finished runs with receipts were thrown away and redone over one of these.
+  const reconnect = { type: "error", message: "Reconnecting... 5/5 (request timed out)" };
+  assert.deepEqual(codex.read(lines(started, reconnect, said("好了"), ended), 0, ""), {
     session: "t",
     text: "好了",
     finished: true,
@@ -276,16 +396,119 @@ test("a plain command: placeholders filled in, stdout is its last message, a bad
   assert.deepEqual(command.read("好了\n", 0, ""), { text: "好了\n" });
   assert.deepEqual(command.read("中途", null, ""), {});
   assert.match(command.read("", 3, "boom").error!, /退出码 3：boom/);
+  // Its output is kept from the end, so the window can begin half way through a character; a lone half can't be stored or
+  // printed, and the hub holds this string in `runs.error` for `status` to read.
+  const half = command.read("", 3, `😀${"x".repeat(299)}`).error!;
+  assert.ok(half.isWellFormed(), half);
+  assert.equal(half, `退出码 3：${"x".repeat(299)}`);
   assert.equal(command.link, undefined, "it has no session to go on in");
+});
+
+test("a plain command's prompt reaches the program as it was written, whatever it contains", () => {
+  // The prompt is what someone asked for; the placeholders belong to the command line, not to the words put in it.
+  const written = [
+    "把 {cwd} 这个词原样打印出来",
+    "价格是 $& 元",
+    "路径 $` 和 $' 也要留下",
+    "{context} 和 {prompt} 都是字面",
+  ];
+  for (const prompt of written) {
+    const argv = command.command({ ...turn, prompt, command: ["tool", "-p", "{prompt}"] });
+    assert.deepEqual(argv, ["tool", "-p", prompt], `${prompt} 传到程序时被改写了`);
+  }
+  // The command line itself still fills in, and one that names the prompt twice gets it twice.
+  const both = command.command({ ...turn, model: "m", command: ["tool", "{prompt}", "{model}"] });
+  assert.deepEqual(both, ["tool", "做这件事", "m"]);
 });
 
 test("a program that isn't there says so", () => {
   assert.throws(() => findProgram("surely-not-installed-anywhere"), /找不到 surely-not-installed-anywhere/);
 });
 
+test("a program on the PATH a terminal's shell sets up is found", { skip: process.platform === "win32" }, () => {
+  const folder = setup("adapters-terminal");
+  const program = join(folder, "terminal-agent");
+  writeFileSync(program, "", { mode: 0o755 });
+  // Like zsh: a login shell that isn't interactive skips ~/.zshrc, and an interactive one may print before the PATH.
+  const terminal = join(folder, "shell.sh");
+  writeFileSync(
+    terminal,
+    `#!/bin/sh\n[ "$1 $2" = "+m -ic" ] || exit 1\nprintf '%s\\n' 'Welcome back' "/nonexistent:${folder}"\n`,
+    {
+      mode: 0o755,
+    },
+  );
+  const shell = process.env.SHELL;
+  process.env.SHELL = terminal;
+  try {
+    assert.equal(findProgram("terminal-agent"), program);
+  } finally {
+    if (shell === undefined) delete process.env.SHELL;
+    else process.env.SHELL = shell;
+  }
+});
+
+test("a program missing at one lookup is found at the next once it's back", () => {
+  const program = join(setup("adapters-reinstall"), "reinstalled-agent");
+  assert.throws(() => findProgram("reinstalled-agent", () => [program]), /找不到 reinstalled-agent/);
+  writeFileSync(program, "", { mode: 0o755 });
+  assert.equal(
+    findProgram("reinstalled-agent", () => [program]),
+    program,
+  );
+});
+
+test("a program the app moved is found where it keeps it now, newest first", () => {
+  const local = setup("adapters-codex-app");
+  const root = join(local, "OpenAI", "Codex", "bin");
+  const yesterday = join(root, "5b4923dff14fbe66");
+  const today = join(root, "89cd6612adc9c8d8");
+  const helpersOnly = join(root, "6b3391ee968b4b80");
+  for (const folder of [yesterday, today, helpersOnly]) mkdirSync(folder, { recursive: true });
+  writeFileSync(join(yesterday, "codex.exe"), "");
+  writeFileSync(join(today, "codex.exe"), "");
+  // The app keeps its other programs in these folders too, and a folder without codex.exe isn't where codex is: the
+  // same as one an update took codex.exe out of after the list was read, which is left out rather than thrown.
+  writeFileSync(join(helpersOnly, "rg.exe"), "");
+  utimesSync(join(yesterday, "codex.exe"), new Date("2026-11-21T00:12:00Z"), new Date("2026-11-21T00:12:00Z"));
+  utimesSync(join(today, "codex.exe"), new Date("2026-11-21T00:13:00Z"), new Date("2026-11-21T00:13:00Z"));
+  const usual = process.env.LOCALAPPDATA;
+  process.env.LOCALAPPDATA = local;
+  try {
+    assert.deepEqual(
+      inTheApp().slice(0, 2),
+      [join(today, "codex.exe"), join(yesterday, "codex.exe")],
+      "the newest folder the app kept a codex.exe in comes first",
+    );
+  } finally {
+    if (usual === undefined) delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA = usual;
+  }
+});
+
+test("a program moved while the worker runs is looked up again", () => {
+  const folder = setup("adapters-moved");
+  const before = join(folder, "5b4923dff14fbe66", "moved-agent");
+  mkdirSync(join(folder, "5b4923dff14fbe66"), { recursive: true });
+  writeFileSync(before, "", { mode: 0o755 });
+  assert.equal(
+    findProgram("moved-agent", () => [before]),
+    before,
+  );
+  const after = join(folder, "89cd6612adc9c8d8", "moved-agent");
+  mkdirSync(join(folder, "89cd6612adc9c8d8"), { recursive: true });
+  writeFileSync(after, "", { mode: 0o755 });
+  unlinkSync(before);
+  assert.equal(
+    findProgram("moved-agent", () => [before, after]),
+    after,
+    "a cached path that's gone isn't an answer",
+  );
+});
+
 test("a line of output that's JSON but no message is noise to every plugin", () => {
   const noise = 'null\n42\n"words"\n[]\n';
-  for (const adapter of [claude, codex, command]) {
+  for (const adapter of [claude, codex, command, dsh, zcode]) {
     assert.doesNotThrow(() => adapter.read(noise, null, ""));
     assert.doesNotThrow(() => adapter.read(noise, 0, ""));
   }

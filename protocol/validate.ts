@@ -11,7 +11,7 @@ export const ANSWER_REF = 500;
 export const DELIVERY_REF = 500;
 export type Later = { key: string; at?: string; about?: string; cancel?: boolean };
 export type Ask = { title: string; text: string; options: string[]; recommend?: number; about?: string; key?: string };
-export type Notice = { title: string; text: string; key?: string };
+export type Notice = { title: string; text: string; key?: string; fyi?: boolean };
 export type Usage = { input?: number; output?: number; cached?: number; cost?: number };
 
 /** Missing figures stay missing: zero is a price or token count that was actually reported. */
@@ -26,6 +26,8 @@ export type Result = {
   outcome: "done" | "nothing" | "failed" | "cancelled";
   summary?: string;
   error?: string;
+  /** A failed round's agent can't work again before this time, such as a subscription's usage limit resetting then. */
+  limitedUntil?: string;
   session?: string;
   usage?: Usage;
   ask?: Ask[];
@@ -73,6 +75,8 @@ export function parseEvent(input: unknown): EventInput {
     link: field("link"),
     hops: hops as number,
   };
+  // Half a Unicode character is stored and looked up as different bytes, so the same id would never be recognised again.
+  if (!event.id.isWellFormed()) throw new InputError("id 里有不完整的字符");
   if (!EVENT_TYPE.test(event.type)) throw new InputError("type 只能用小写字母、数字和 . _ -，以字母开头");
   // The subject and link go into the Agent's prompt, so neither may carry words: a subject is an identifier, a link a
   // web address in plain ASCII (anything else percent-encoded).
@@ -122,11 +126,15 @@ const validAsk = (ask: Item) =>
       (ask.recommend as number) >= 0 &&
       (ask.recommend as number) < ask.options.length));
 
+/** A question as a receipt asks it, here asked by a task elsewhere. */
+export const isAsk = (value: unknown) => isItem(value) && validAsk(value as Item);
+
 const validNotice = (notice: Item) =>
-  only(notice, ["title", "text", "key"]) &&
+  only(notice, ["title", "text", "key", "fyi"]) &&
   text(notice.title, 200) &&
   text(notice.text, 4000) &&
-  optional(notice.key, 100);
+  optional(notice.key, 100) &&
+  (notice.fyi === undefined || typeof notice.fyi === "boolean");
 
 const validResolve = (item: Item) =>
   only(item, ["card", "reason"]) &&
@@ -152,7 +160,19 @@ export function parseResult(input: unknown): Result {
   }
   const result = { ...input } as Item;
   if (
-    !only(result, ["outcome", "summary", "error", "session", "usage", "ask", "notice", "resolve", "later", "events"])
+    !only(result, [
+      "outcome",
+      "summary",
+      "error",
+      "limitedUntil",
+      "session",
+      "usage",
+      "ask",
+      "notice",
+      "resolve",
+      "later",
+      "events",
+    ])
   ) {
     throw new InputError("结果里有不认识的字段");
   }
@@ -161,6 +181,9 @@ export function parseResult(input: unknown): Result {
   }
   if (!optional(result.summary, 500) || !optional(result.error, 500) || !optional(result.session, 500)) {
     throw new InputError("summary、error、session 最多 500 字");
+  }
+  if (result.limitedUntil !== undefined && (result.outcome !== "failed" || !dateTime(result.limitedUntil))) {
+    throw new InputError("limitedUntil 只能跟 failed 一起交，要是带时区的 ISO 时间");
   }
   if (!validUsage(result.usage)) throw new InputError("usage 要是对象，里面要是有限的非负数字");
   if (!listOf(result.ask, 5, validAsk)) {
